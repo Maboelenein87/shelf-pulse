@@ -1568,7 +1568,7 @@ function firstManageTab(conf){ return (conf.manageTabs && conf.manageTabs[0]) ||
 const KPI_TARGET = { OSA:60, SOS:15, SUC:80 };
 function kpiOk(kind, v){ return v!=null && isFinite(v) && v >= KPI_TARGET[kind]; }
 function kpiChip(kind, v, label){ return v==null ? statusChip('neutral', label) : statusChip(kpiOk(kind,v)?'on':'off', label); }
-const APP_BUILD = '2026-11-04 · delegation period';
+const APP_BUILD = '2026-12-08 · route cycle zero targets';
 // Clears this app's cached files and reloads. Logins and unsent visit drafts live in localStorage, which
 // this never touches, so it's safe to tap mid-shift.
 async function forceAppUpdate(){
@@ -4508,13 +4508,13 @@ function addNpdSlides(pptx, approved){
     const s = pptx.addSlide();
     s.addText("NPD's / Innovations" + (items.length>PER ? ` (${Math.floor(off/PER)+1}/${Math.ceil(items.length/PER)})` : ''), { x:0.5, y:0.35, w:12, h:0.5, fontSize:26, bold:true, color:PPT_DARK });
     s.addText(`New SKUs and innovations tracked from each branch's latest visit.${benchmark?` Coverage benchmark: ${benchmark.name} at ${fmt(benchmark.cov)}% (${benchmark.outlets}/${benchmark.eligible} outlets).`:''}`, { x:0.5, y:0.9, w:12.3, h:0.35, fontSize:10.5, italic:true, color:PPT_SOFT });
-    const header = ['NPD','Type','Vel/outlet/d','Coverage','vs top SKU','Stock days','Cust.','Outlets','SOS%','SUC%','Best customer','Weakest customer'].map(h=>({text:h, options:{bold:true, color:'FFFFFF', fill:{color:PPT_RED}}}));
+    const header = ['NPD','Type','Vel 30d (trend)','Coverage','vs top SKU','Stock days','Cust.','Outlets','SOS%','SUC%','Best customer','Weakest customer'].map(h=>({text:h, options:{bold:true, color:'FFFFFF', fill:{color:PPT_RED}}}));
     const table = [header];
     chunk.forEach((n,i)=>{
       const fillC = i%2?'F6F2EF':'FFFFFF';
       const lowStock = n.stockDays!=null && n.stockDays<OPP_LOW_STOCK_DAYS;
       const cells = [
-        n.sku.name, n.type==='innovation'?'Innovation':'New SKU', fmt(n.velPerOutlet,1),
+        n.sku.name, n.type==='innovation'?'Innovation':'New SKU', fmt(n.velPerOutlet,1)+(n.trendPct!=null?` ${npdTrendText(n)}`:''),
         `${fmt(n.cov)}% (${n.outlets}/${n.eligible})`, n.vsTop!=null?fmt(n.vsTop)+'%':'—',
         n.stockDays!=null?fmt(n.stockDays,1)+'d':'—', `${n.customers}/${n.customersEligible}`, String(n.outlets),
         n.sos!=null?fmt(n.sos):'—', n.sfr!=null?fmt(n.sfr):'—',
@@ -4524,7 +4524,7 @@ function addNpdSlides(pptx, approved){
       table.push(cells.map((v,ci)=>({ text:v, options:{ fill:{color:fillC}, bold:ci===0,
         color: (ci===5 && lowStock) || (ci===8 && n.sos!=null && !kpiOk('SOS',n.sos)) || (ci===9 && n.sfr!=null && n.sfr<OPP_LOW_SUC_PCT) ? PPT_RED : PPT_DARK } })));
     });
-    s.addTable(table, { x:0.5, y:1.4, w:12.3, colW:[1.7,0.85,0.85,1.2,0.8,0.75,0.55,0.65,0.5,0.5,1.95,2.0], fontSize:9.5, border:{color:PPT_LINE, pt:0.5}, autoPage:false, rowH:0.5 });
+    s.addTable(table, { x:0.5, y:1.4, w:12.3, colW:[1.6,0.85,1.15,1.2,0.8,0.75,0.55,0.65,0.5,0.5,1.85,1.9], fontSize:9.5, border:{color:PPT_LINE, pt:0.5}, autoPage:false, rowH:0.5 });
     const notes = [];
     chunk.forEach(n=>{
       const bits = [];
@@ -4536,7 +4536,7 @@ function addNpdSlides(pptx, approved){
       if(bits.length) notes.push(`${n.sku.name}: ${bits.join(' · ')}`);
     });
     if(notes.length) s.addText(notes.join('\n'), { x:0.5, y:Math.min(5.1, 1.4+0.5*(chunk.length+1)+0.25), w:12.3, h:1.7, fontSize:10, color:PPT_DARK, valign:'top', paraSpaceAfter:3 });
-    s.addText('Coverage = outlets with the NPD on shelf ÷ outlets of customers it is sold at · vs top SKU = its coverage as % of the best-covered regular SKU · Stock days = network stock ÷ daily velocity (red under ' + OPP_LOW_STOCK_DAYS + ' days) · Vel in brackets = units/outlet/day.', { x:0.5, y:6.75, w:12.3, h:0.35, fontSize:8.5, italic:true, color:PPT_SOFT });
+    s.addText('Coverage = outlets with the NPD on shelf ÷ outlets of customers it is sold at · vs top SKU = its coverage as % of the best-covered regular SKU · Stock days = network stock ÷ daily velocity (red under ' + OPP_LOW_STOCK_DAYS + ' days) · Vel 30d = average units/store/day over the last 30 days (▲▼ = change vs the previous 30 days; ±5% counts as flat); in brackets = same unit.', { x:0.5, y:6.75, w:12.3, h:0.35, fontSize:8.5, italic:true, color:PPT_SOFT });
     pptFooter(s, "NPD's / Innovations");
   }
 }
@@ -5435,9 +5435,10 @@ function selectRouteCycleSheet(name){ loadRouteCycleSheet(name); }
 function cancelRouteCycleUpload(){ State.routeCycleRows = null; State.routeCyclePreview = null; State.routeCycleWb = null; State.routeCycleSheets = null; State.routeCycleSheet = null; render(); }
 async function applyRouteCycleUpload(){
   if(!State.routeCycleRows) return;
-  if(!confirm(`Apply ${State.routeCycleRows.length} rows from sheet "${State.routeCycleSheet||''}"? This updates the account list and merchandiser directory — existing data for matched accounts will be overwritten with values from the file.`)) return;
+  if(!confirm(`Apply ${State.routeCycleRows.length} rows from sheet "${State.routeCycleSheet||''}"? This updates the account list and merchandiser directory — existing data for matched accounts will be overwritten with values from the file.\n\nBranches that are NOT in this file keep all their data and history, but their monthly target is set to 0.`)) return;
   try{
     const directoryUpdates = {};
+    const inSheetIds = new Set(); // every account the sheet matched or created — everything else gets a zero target below
     State.routeCycleRows.forEach(row => {
       const name = String(row[ROUTE_CYCLE_COLUMNS.name]||'').trim();
       const branch = String(row[ROUTE_CYCLE_COLUMNS.branch]||'').trim();
@@ -5460,6 +5461,7 @@ async function applyRouteCycleUpload(){
         acct = State.accounts.find(a => a.name.trim().toLowerCase()===name.toLowerCase() && a.branch.trim().toLowerCase()===branch.toLowerCase());
       }
       if(acct){
+        inSheetIds.add(acct.id); delete acct.routeCycleZeroed; // back in the route plan → target comes from the sheet again
         // Name/branch text is overwritten every time (latest upload wins) — this is what lets a
         // previously-mislabeled account self-correct once matched by its stable code, instead of
         // permanently keeping whatever text happened to be typed in the very first upload.
@@ -5474,16 +5476,24 @@ async function applyRouteCycleUpload(){
         if(custId) acct.customerId = custId;
         if(visitTarget!=null) acct.visitTarget = visitTarget;
       } else {
-        State.accounts.push({ id:'acc_'+uid(), name, branch, channel, region, merch: merchName, sup: supName, merchCode, supCode, customerId: custId, target: 0, visitTarget: visitTarget||0 });
+        const newId = 'acc_'+uid(); inSheetIds.add(newId);
+        State.accounts.push({ id:newId, name, branch, channel, region, merch: merchName, sup: supName, merchCode, supCode, customerId: custId, target: 0, visitTarget: visitTarget||0 });
       }
       if(merchCode && merchName) directoryUpdates[merchCode] = { name: merchName, active };
       if(supCode && supName) directoryUpdates[supCode] = { name: supName, active: true };
+    });
+    // Branches NOT in the new route plan keep every account record and all their visit history, but carry no target this cycle.
+    let zeroed = 0;
+    State.accounts.forEach(a=>{
+      if(a.medium==='ecomm' || inSheetIds.has(a.id)) return;
+      if((a.visitTarget||0)!==0 || (a.target||0)!==0) zeroed++;
+      a.visitTarget = 0; a.target = 0; a.routeCycleZeroed = todayStr().slice(0,7);
     });
     await saveAccounts();
     State.merchDirectory = { ...State.merchDirectory, ...directoryUpdates };
     await refSet('merchDirectory', State.merchDirectory, ACCOUNTS_DATA_VERSION);
     const preview = State.routeCyclePreview;
-    showToast(`Applied ✓ — ${preview.newAccounts} new account${preview.newAccounts===1?'':'s'}, ${preview.updatedAccounts} updated, ${Object.keys(directoryUpdates).length} merchandiser/supervisor codes recorded.`);
+    showToast(`Applied ✓ — ${preview.newAccounts} new account${preview.newAccounts===1?'':'s'}, ${preview.updatedAccounts} updated, ${zeroed} old branch${zeroed===1?'':'es'} not in the plan set to zero target, ${Object.keys(directoryUpdates).length} merchandiser/supervisor codes recorded.`);
     State.routeCycleRows = null; State.routeCyclePreview = null; State.routeCycleWb = null; State.routeCycleSheets = null; State.routeCycleSheet = null;
     render();
   }catch(e){
@@ -6738,7 +6748,7 @@ function manageBackendUploadsHtml(){
         ${statusChip('on', `${State.routeCyclePreview.newAccounts} new accounts`)}
         ${statusChip('watch', `${State.routeCyclePreview.updatedAccounts} updated`)}
         ${statusChip(State.routeCyclePreview.merchChanges>0?'watch':'neutral', `${State.routeCyclePreview.merchChanges} change merchandiser`)}
-        ${statusChip('neutral', `${State.routeCyclePreview.notInFile} existing branches not in this sheet (left unchanged)`)}
+        ${statusChip('neutral', `${State.routeCyclePreview.notInFile} existing branches not in this sheet → keep their data, target set to 0`)}
       </div>
       <div style="display:flex;gap:8px;margin-top:10px">
         <button class="btn btn-primary btn-sm" onclick="applyRouteCycleUpload()">Apply</button>
@@ -7062,6 +7072,26 @@ function computeNpdAnalysis(approved){
   const customers = computeCustomerAnalysis(approved);
   const catSku = {}; // same velocity the Category dashboard shows (average of every visit reading), so one SKU never has two different velocities
   try{ computeCategoryAnalysis(approved).skuRows.forEach(r=>{ catSku[r.id] = r; }); }catch(e){ console.error('NPD category velocity failed', e); }
+  // ---- Momentum: velocity over time windows, not a lifetime average ----
+  // One reading = units sold ÷ days since the store's previous visit, taken from each approved visit. Only readings where
+  // the product was physically there (opening, deliveries or closing > 0) count — zero sales WITH stock present is a real
+  // zero and is included, so a stalled store pulls the figure down. Windows: last 30 days vs the 30 before, plus 8 weekly buckets.
+  const DAY = 86400000, nowMs = Date.now();
+  const npdIds = new Set(npds.map(k=>k.id));
+  const mom = {}; npds.forEach(k=>{ mom[k.id] = { cur:[], prev:[], weeks:Array.from({length:8},()=>[]) }; });
+  approved.forEach(v=>{
+    const t = v.date ? new Date(v.date+'T12:00:00').getTime() : (v.submittedAt||0);
+    const age = (nowMs - t)/DAY; if(!(age>=-1) || age>=60) return;
+    let agg; try{ agg = visitAggregate(v); }catch(e){ return; }
+    agg.items.forEach(it=>{
+      if(!npdIds.has(it.skuId)) return;
+      const n = x=>{ const f=parseFloat(x); return isNaN(f)?0:f; };
+      if(!(n(it.opening)>0 || n(it.deliveries)>0 || n(it.closing)>0)) return; // product wasn't there at all
+      const vel = it.calc.velocity; const m = mom[it.skuId];
+      if(age < 30) m.cur.push(vel); else if(age < 60) m.prev.push(vel);
+      const w = Math.floor(Math.max(0,age)/7); if(w<8) m.weeks[w].push(vel);
+    });
+  });
   const stat = {};
   State.skus.forEach(s=>{ stat[s.id] = { eligible:0, carrying:0, custEligible:new Set(), custCarry:new Set(), rows:[] }; });
   customers.forEach(c=>{
@@ -7118,7 +7148,11 @@ function computeNpdAnalysis(approved){
       sku:s, type:s.npdType, launch:s.npdLaunch||'', daysSince: (daysSince!=null && daysSince>=0) ? daysSince : null,
       outlets:st.carrying, eligible:st.eligible, cov, vsTop: benchmark && benchmark.cov>0 ? cov/benchmark.cov*100 : null,
       customers:st.custCarry.size, customersEligible:st.custEligible.size,
-      velPerOutlet: catSku[s.id] ? catSku[s.id].avgVelPerStore : (velRows.length ? velTotal/velRows.length : 0), velTotal,
+      velLife: catSku[s.id] ? catSku[s.id].avgVelPerStore : (velRows.length ? velTotal/velRows.length : 0),
+      vel30: mom[s.id].cur.length ? avgOf(mom[s.id].cur) : null, n30: mom[s.id].cur.length,
+      velPrev30: mom[s.id].prev.length ? avgOf(mom[s.id].prev) : null, nPrev30: mom[s.id].prev.length,
+      weekly: mom[s.id].weeks.map(a=>({ avg: a.length ? avgOf(a) : null, n:a.length })).reverse(), // oldest → newest
+      velTotal,
       stockTotal, stockDays: velTotal>0 ? stockTotal/velTotal : null,
       oosOutlets: st.rows.filter(r=>!r.carrying).length, lostOutlets: catSku[s.id] ? catSku[s.id].lostCount : 0,
       sfr: avgOf(sfrVals), sos: avgOf(sosVals), sosVsShahd: avgOf(sosShVals),
@@ -7126,7 +7160,23 @@ function computeNpdAnalysis(approved){
       custRows, notListed, bestCust, weakCust, bestBranch, weakBranch,
     };
   });
+  items.forEach(n=>{
+    n.velPerOutlet = n.vel30!=null ? n.vel30 : n.velLife; // headline = last 30 days (falls back to lifetime if nothing in the window)
+    n.velIsRecent = n.vel30!=null;
+    n.trendPct = (n.vel30!=null && n.velPrev30!=null && n.velPrev30>0) ? (n.vel30-n.velPrev30)/n.velPrev30*100 : null;
+    n.trend = n.trendPct==null ? 'na' : (n.trendPct>5 ? 'up' : (n.trendPct<-5 ? 'down' : 'flat'));
+  });
   return { items, benchmark };
+}
+function npdTrendArrow(n){ return n.trend==='up'?'▲':(n.trend==='down'?'▼':(n.trend==='flat'?'▶':'')); }
+function npdTrendText(n){ return n.trendPct==null ? '' : `${npdTrendArrow(n)} ${n.trendPct>0?'+':''}${fmt(n.trendPct)}%`; }
+function npdTrendColor(n){ return n.trend==='up'?'var(--green)':(n.trend==='down'?'var(--red)':'var(--ink-soft)'); }
+function npdWeeklyBarsHtml(n){
+  const vals = n.weekly.map(w=>w.avg); const max = Math.max(0.0001, ...vals.map(v=>v||0));
+  return `<div style="display:flex;align-items:flex-end;gap:5px;height:56px;margin:6px 0 2px">${n.weekly.map((w,i)=>`<div style="flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%" title="${w.n} readings">
+      <div style="font-size:9px;color:var(--ink-soft)">${w.avg!=null?fmt(w.avg,1):''}</div>
+      <div style="width:100%;height:${w.avg!=null?Math.max(3,Math.round(w.avg/max*34)):2}px;background:${w.avg!=null?(i===7?'var(--red)':'#C9A9A6'):'var(--line)'};border-radius:3px 3px 0 0"></div></div>`).join('')}</div>
+    <div style="display:flex;gap:5px;font-size:9px;color:var(--ink-soft)">${n.weekly.map((w,i)=>`<div style="flex:1;text-align:center">${i===7?'this wk':`-${7-i}w`}</div>`).join('')}</div>`;
 }
 function npdKpiTile(num, lbl, accent){ return `<div class="kpi${accent?' accent':''}"><div class="num" style="font-size:20px">${num}</div><div class="lbl">${lbl}</div></div>`; }
 function npdCardHtml(n, benchmark){
@@ -7137,7 +7187,8 @@ function npdCardHtml(n, benchmark){
     <div class="visit-main">${s.name}${npdBadgeHtml(s)}</div>
     <div class="visit-sub">${s.category||''}${s.rsp?` · RSP ${fmt(s.rsp)} EGP`:''}${n.launch?` · launched ${n.launch}${n.daysSince!=null?` (${n.daysSince} days ago)`:''}`:''}</div>
     <div class="kpi-grid" style="margin-top:10px">
-      ${npdKpiTile(fmt(n.velPerOutlet,1), 'Velocity / store / day (as in Categories) / السرعة', true)}
+      ${npdKpiTile(fmt(n.velPerOutlet,1), n.velIsRecent ? `Velocity / store / day — last 30 days (${n.n30} readings) / السرعة` : 'Velocity / store / day — lifetime (no readings in last 30 days)', true)}
+      ${npdKpiTile(n.trendPct!=null?`<span style="color:${npdTrendColor(n)}">${npdTrendText(n)}</span>`:'—', n.velPrev30!=null?`Momentum vs previous 30 days (${fmt(n.velPrev30,1)}, ${n.nPrev30} readings) / الزخم`:'Momentum — not enough history yet')}
       ${npdKpiTile(fmt(n.cov)+'%', `Coverage · ${n.outlets}/${n.eligible} outlets / التغطية`)}
       ${npdKpiTile(n.vsTop!=null?fmt(n.vsTop)+'%':'—', benchmark?`vs top SKU coverage (${benchmark.name}: ${fmt(benchmark.cov)}%)`:'vs top SKU coverage')}
       ${npdKpiTile(n.stockDays!=null?fmt(n.stockDays,1)+'d':'—', `Stock level in days (${fmt(n.stockTotal)} units) ${stockChip}`)}
@@ -7145,8 +7196,11 @@ function npdCardHtml(n, benchmark){
       ${npdKpiTile(fmt(n.outlets), 'Outlets available / الفروع')}
       ${npdKpiTile(n.sos!=null?fmt(n.sos)+'%':'—', 'SOS (share of category shelf) / حصة الرف')}
       ${npdKpiTile(n.sfr!=null?fmt(n.sfr)+'%':'—', 'SUC (share of Shahd space)')}
+      ${npdKpiTile(fmt(n.velLife,1), 'Lifetime velocity (since launch, as in Categories)')}
     </div>
-    <div class="hint" style="line-height:1.7">
+    <div class="hint" style="margin-top:2px"><b>Weekly velocity build-up (last 8 weeks)</b></div>
+    ${npdWeeklyBarsHtml(n)}
+    <div class="hint" style="line-height:1.7;margin-top:8px">
       ${n.bestCust?`🏆 <b>Best customer:</b> ${n.bestCust.name} — ${fmt(n.bestCust.vel,1)}/outlet/day across ${n.bestCust.outlets} outlet${n.bestCust.outlets===1?'':'s'}<br>`:''}
       ${n.weakCust&&n.bestCust&&n.weakCust.name!==n.bestCust.name?`⚠️ <b>Weakest customer:</b> ${n.weakCust.name} — ${fmt(n.weakCust.vel,1)}/outlet/day<br>`:''}
       ${n.bestBranch?`🏆 <b>Best branch:</b> ${n.bestBranch.customer} · ${n.bestBranch.branch} — ${fmt(n.bestBranch.vel,1)}/day<br>`:''}
@@ -7186,7 +7240,7 @@ function dashNpdBlock(approved){
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div class="visit-main">🚀 NPDs / المنتجات الجديدة</div>${canOpen?`<button class="btn btn-ghost btn-sm" onclick="go('npd')">Open NPDs tab →</button>`:''}</div>
     ${res.items.map(n=>`<div style="border-top:1px solid var(--line);margin-top:10px;padding-top:10px">
       <div class="visit-sub" style="font-weight:700;color:var(--ink)">${n.sku.name}${npdBadgeHtml(n.sku)}</div>
-      <div class="hint" style="line-height:1.7">Velocity ${fmt(n.velPerOutlet,1)}/outlet/day · Coverage ${fmt(n.cov)}% (${n.outlets}/${n.eligible} outlets${n.vsTop!=null?`, ${fmt(n.vsTop)}% of top SKU`:''}) · Stock ${n.stockDays!=null?fmt(n.stockDays,1)+' days':'—'} · ${n.customers} customer${n.customers===1?'':'s'}${n.sos!=null?` · SOS ${fmt(n.sos)}%`:''}${n.bestCust?`<br>🏆 ${n.bestCust.name}${n.weakCust&&n.weakCust.name!==n.bestCust.name?` · ⚠️ ${n.weakCust.name}`:''}`:''}</div>
+      <div class="hint" style="line-height:1.7">Velocity ${fmt(n.velPerOutlet,1)}/outlet/day${n.velIsRecent?' (30d)':''}${n.trendPct!=null?` <b style="color:${npdTrendColor(n)}">${npdTrendText(n)}</b>`:''} · Coverage ${fmt(n.cov)}% (${n.outlets}/${n.eligible} outlets${n.vsTop!=null?`, ${fmt(n.vsTop)}% of top SKU`:''}) · Stock ${n.stockDays!=null?fmt(n.stockDays,1)+' days':'—'} · ${n.customers} customer${n.customers===1?'':'s'}${n.sos!=null?` · SOS ${fmt(n.sos)}%`:''}${n.bestCust?`<br>🏆 ${n.bestCust.name}${n.weakCust&&n.weakCust.name!==n.bestCust.name?` · ⚠️ ${n.weakCust.name}`:''}`:''}</div>
     </div>`).join('')}
   </div>`;
 }
