@@ -1568,7 +1568,7 @@ function firstManageTab(conf){ return (conf.manageTabs && conf.manageTabs[0]) ||
 const KPI_TARGET = { OSA:60, SOS:15, SUC:80 };
 function kpiOk(kind, v){ return v!=null && isFinite(v) && v >= KPI_TARGET[kind]; }
 function kpiChip(kind, v, label){ return v==null ? statusChip('neutral', label) : statusChip(kpiOk(kind,v)?'on':'off', label); }
-const APP_BUILD = '2026-12-08 · route cycle zero targets';
+const APP_BUILD = '2026-12-08 · discontinued branches';
 // Clears this app's cached files and reloads. Logins and unsent visit drafts live in localStorage, which
 // this never touches, so it's safe to tap mid-shift.
 async function forceAppUpdate(){
@@ -2820,6 +2820,31 @@ function screenLogin(){
 function setLoginPassword(v){ State.loginPassword = v; }
 
 /* ============================= SCREENS ============================= */
+/* ---- Discontinued branches: not in the latest route plan (set by the route cycle upload → account.routeCycleZeroed).
+   Their account record and every visit stay in the database and can be viewed in the Customers tab, but they carry no
+   target and are EXCLUDED from the dashboard, scorecards, team view, NPDs and the PPT/analysis exports. ---- */
+function isDiscontinuedAccount(a){ return !!(a && a.routeCycleZeroed); }
+function discontinuedLookup(){
+  const ids = new Set(), keys = new Set();
+  State.accounts.forEach(a=>{ if(isDiscontinuedAccount(a)){ ids.add(a.id); keys.add((a.name||'').trim().toLowerCase()+'|'+(a.branch||'').trim().toLowerCase()); } });
+  return { ids, keys, any: ids.size>0 };
+}
+function isDiscontinuedVisit(v, lk){
+  lk = lk || discontinuedLookup();
+  if(!lk.any) return false;
+  if(v.accountId && lk.ids.has(v.accountId)) return true;
+  if(v.accountId && State.accounts.some(a=>a.id===v.accountId)) return false; // account exists and is active
+  return lk.keys.has((v.accountName||'').trim().toLowerCase()+'|'+(v.branch||'').trim().toLowerCase());
+}
+// Approved field visits that count toward every KPI (active, in-plan branches only)
+function scoredApprovedVisits(){
+  const lk = discontinuedLookup();
+  return State.visits.filter(v=>v.status==='approved' && v.medium!=='ecomm' && !isDiscontinuedVisit(v, lk));
+}
+function discontinuedApprovedVisits(){
+  const lk = discontinuedLookup(); if(!lk.any) return [];
+  return State.visits.filter(v=>v.status==='approved' && v.medium!=='ecomm' && isDiscontinuedVisit(v, lk));
+}
 function screenHome(){
   const pendingCount = State.visits.filter(v=>v.status==='pending').length;
   const approved = State.visits.filter(v=>v.status==='approved' && v.medium!=='ecomm');
@@ -3383,7 +3408,7 @@ async function runPptAccountExport(name){
 }
 function pptExportMenuHtml(){
   if(State.pptExportMode==='account-pick'){
-    const approvedForList = State.visits.filter(v=>v.status==='approved' && v.medium!=='ecomm');
+    const approvedForList = scoredApprovedVisits();
     const names = [...new Set(computeCustomerAnalysis(approvedForList).map(c=>c.name))].sort((a,b)=>a.localeCompare(b));
     const q = (State.pptAccountSearch||'').toLowerCase();
     const filtered = q ? names.filter(n=>n.toLowerCase().includes(q)) : names;
@@ -3427,7 +3452,7 @@ function dashCoverageText(approved){
   }catch(e){ return ''; }
 }
 function screenDashboard(){
-  const approved = State.visits.filter(v=>v.status==='approved' && v.medium!=='ecomm');
+  const approved = scoredApprovedVisits();
   if(approved.length===0){
     return `<div class="screen"><h1>Dashboard / لوحة التحكم</h1><p class="lede">Live KPIs from approved visits.</p>
     ${State.visits.length>0 ? `<button class="btn-sm" style="background:var(--green);color:#fff;border:none;border-radius:9px;padding:8px 12px;font-size:11.5px;font-weight:700;cursor:pointer;margin-bottom:12px" onclick="exportExcel()" id="xlsx-btn">⬇ Export Excel (all visits)</button>` : ''}
@@ -3827,25 +3852,27 @@ function screenEcommDashboard(){
 
 /* ---- Customers (customer → branch drill-down: last visit, duration, totals) ---- */
 function screenAccounts(){
-  let approved = State.visits.filter(v=>v.status==='approved' && v.medium!=='ecomm');
+  let approved = scoredApprovedVisits();
+  let discApproved = discontinuedApprovedVisits();
   if(State.role==='supervisor'){
     const mySet = makeTeamSet(myMerchandisers());
     approved = approved.filter(v=>mySet.hasVisit(v));
+    discApproved = discApproved.filter(v=>mySet.hasVisit(v));
   }
   const customers = computeCustomerAnalysis(approved);
-  if(customers.length===0) return `<div class="screen"><h1>Customers / العملاء</h1>${emptyState('🏬','No approved visits yet','Data appears here once visits are approved.')}</div>`;
-  return `<div class="screen">
-    <h1>Customers / العملاء</h1>
-    <p class="lede">Every customer, drill into branches for last visit, duration &amp; totals.</p>
-    ${customers.map(c=>{
-      const open = State.expandedCategory === 'acct:'+c.name;
+  const discCustomers = discApproved.length ? computeCustomerAnalysis(discApproved) : [];
+  if(customers.length===0 && discCustomers.length===0) return `<div class="screen"><h1>Customers / العملاء</h1>${emptyState('🏬','No approved visits yet','Data appears here once visits are approved.')}</div>`;
+  const discBadge = ` <span style="display:inline-block;margin-left:5px;padding:1px 7px;border-radius:10px;font-size:9.5px;font-weight:800;background:#ECEFF1;color:#546E7A;vertical-align:middle">🚫 DISCONTINUED</span>`;
+  const renderCust = (c, disc)=>{
+      const ckey = 'acct:'+(disc?'disc|':'')+c.name;
+      const open = State.expandedCategory === ckey;
       return `<div class="card">
-        <div class="branch-toggle" onclick="toggleCategory('acct:${c.name.replace(/'/g,"\\'")}')">
-          <div><div class="visit-main">${c.name}</div><div class="visit-sub">${c.branchCount} branch${c.branchCount>1?'es':''}</div></div>
+        <div class="branch-toggle" onclick="toggleCategory('${ckey.replace(/'/g,"\\'")}')">
+          <div><div class="visit-main">${c.name}${disc?discBadge:''}</div><div class="visit-sub">${c.branchCount} branch${c.branchCount>1?'es':''}</div></div>
           <div style="font-size:16px">${open?'−':'+'}</div>
         </div>
         ${open ? c.branches.map(b=>{
-          const bKey = 'abr:'+c.name+'|'+b.branch;
+          const bKey = 'abr:'+(disc?'d|':'')+c.name+'|'+b.branch;
           const bOpen = State.expandedBranch === bKey;
           // Looked up by the branch's own account ids — NOT by name text. c.name here is the canonical
           // customer name ("سعودي") while accounts and visits store the raw ERP spelling ("سعودى"), and a
@@ -3882,11 +3909,12 @@ function screenAccounts(){
             ${kpiChip('SUC', b.sfr, `SUC ${fmt(b.sfr)}%`)}
             ${kpiChip('SOS', b.sos, `SOS ${fmt(b.sos)}% (${fmt(shahdFacingsAbs)} / ${fmt(catFacingsAbs)} facings)`)}
             ${acct && acct.visitTarget ? statusChip(visitsThisMonth>=acct.visitTarget?'on':'watch', `Visits this month: ${visitsThisMonth} / ${fmt(acct.visitTarget)} target`) : ''}
+            ${disc ? statusChip('off', '🚫 Discontinued — view only, not counted in KPIs') : ''}
             ${statusChip('neutral', `Merch: ${acct?acct.merch:'—'}`)}
             ${statusChip('neutral', `Supervisor: ${acct?acct.sup:'—'}`)}
           </div>
           ${(() => {
-            const canManageGallery = State.role==='merch_head' || State.role==='trade_marketing' || State.role==='supervisor';
+            const canManageGallery = !disc && State.role==='merch_head' || State.role==='trade_marketing' || State.role==='supervisor';
             const gallery = acct ? ((State.galleries[acct.id] && State.galleries[acct.id].photos) || []) : [];
             if(!acct) return '';
             return `<div style="margin:0 0 10px">
@@ -3903,7 +3931,12 @@ function screenAccounts(){
           })()}` : ''}`;
         }).join('') : ''}
       </div>`;
-    }).join('')}
+};
+  return `<div class="screen">
+    <h1>Customers / العملاء</h1>
+    <p class="lede">Every customer, drill into branches for last visit, duration &amp; totals.</p>
+    ${customers.map(c=>renderCust(c,false)).join('')}
+    ${discCustomers.length ? `<h2 style="margin-top:22px">Discontinued / متوقف</h2><p class="lede">Not in the current route plan — view only. Their visit history is kept, but they carry no target and are <b>not counted</b> in the Dashboard, Scorecard, NPDs or PPT.</p>${discCustomers.map(c=>renderCust(c,true)).join('')}` : ''}
   </div>`;
 }
 function computeNetworkStockSummary(approved){
@@ -4215,7 +4248,7 @@ function newPptx(title){
 // Everything every export mode needs computed once — approved-only, latest-visit-only for current
 // state (matches the Dashboard exactly), full-history only for genuine compliance metrics.
 function buildPptContext(){
-  const approved = State.visits.filter(v=>v.status==='approved' && v.medium!=='ecomm');
+  const approved = scoredApprovedVisits();
   const aggs = approved.map(v=>visitAggregate(v));
   const avg = f => aggs.length ? aggs.reduce((s,a)=>s+f(a),0)/aggs.length : 0;
   const latestVisitsForPpt = findLatestVisitPerBranch(approved);
@@ -5706,7 +5739,7 @@ function screenTeam(){
   if(names.length===0) return `<div class="screen"><h1>Team / الفريق</h1><p class="lede">Merchandiser performance vs targets.</p>${emptyState('👥','No visits yet','')}</div>`;
   const rows = names.map(name=>{
     const mine = State.visits.filter(v=>sameName(v.auditor, name));
-    const approved = mine.filter(v=>v.status==='approved' && v.medium!=='ecomm');
+    const lkT = discontinuedLookup(); const approved = mine.filter(v=>v.status==='approved' && v.medium!=='ecomm' && !isDiscontinuedVisit(v, lkT));
     const aggs = approved.map(visitAggregate);
     const avg = f => aggs.length ? aggs.reduce((s,a)=>s+f(a),0)/aggs.length : 0;
     const target = targetForMerch(name);
@@ -5973,7 +6006,7 @@ function screenMonthlyScorecard(){
   const month = State.scorecardMonth || todayStr().slice(0,7);
   const monthLabel = new Date(month+'-01T00:00:00').toLocaleDateString('en-GB',{year:'numeric', month:'long'});
   const monthPicker = `<input type="month" value="${month}" onchange="setScorecardMonth(this.value)" style="margin-bottom:12px"/>`;
-  const pool = State.visits.filter(v=>v.status==='approved' && v.medium!=='ecomm' && (v.date||'').slice(0,7)===month);
+  const pool = scoredApprovedVisits().filter(v=>(v.date||'').slice(0,7)===month);
   const isSup = State.role==='supervisor';
   if(State.scorecardMerch){
     const r = computeMonthlyScorecard(month).find(x=>sameName(x.merch, State.scorecardMerch));
@@ -6019,7 +6052,7 @@ function allTimeScoreRows(pool, mySet){
 }
 function screenScorecard(){
   if(State.scorecardView==='monthly') return screenMonthlyScorecard();
-  const pool = State.visits.filter(v=>v.status==='approved' && v.medium!=='ecomm');
+  const pool = scoredApprovedVisits();
   const rows = allTimeScoreRows(pool, null);
   const title = 'Scorecard / بطاقة الأداء';
   const isSup = State.role==='supervisor';
@@ -7217,7 +7250,7 @@ function npdCardHtml(n, benchmark){
   </div>`;
 }
 function screenNpd(){
-  const approved = State.visits.filter(v=>v.status==='approved' && v.medium!=='ecomm');
+  const approved = scoredApprovedVisits();
   const flagged = npdSkuList();
   if(!flagged.length){
     return `<div class="screen"><h1>NPDs / المنتجات الجديدة</h1><p class="lede">New SKUs and innovations performance.</p>
