@@ -1081,8 +1081,41 @@ function isTypingNow(){
 // the older 2-minute photo-to-submit check in Manage SKUs, which only covers visits without a real
 // arrival timestamp to work from.
 const SHORT_COMPLETION_MINUTES = 20;
+/* ---- Phone stability: supervisors and any phone used for management used to download EVERY visit ever submitted
+   (thousands of documents, each with ~20 SKU lines and photo links) into memory at startup, and re-render the whole
+   analysis on every live change. iPhone Safari kills a tab that grows past its memory limit, which shows up as
+   "the app doesn't open" or "it restarts from the start whenever I tap something". So those users now load the last
+   30 days only (supervisors on a laptop: 90); desktop management keeps the full history. Nothing at all is loaded before login. "Load full history" is always one tap away. ---- */
+const VISITS_LITE_DAYS_PHONE = 30, VISITS_LITE_DAYS_SUPERVISOR = 90;
+function isPhoneDevice(){
+  try{ return /iPhone|iPod|Android.+Mobile/i.test(navigator.userAgent) || (navigator.maxTouchPoints>1 && Math.min(screen.width, screen.height) < 500); }
+  catch(e){ return false; }
+}
+function visitsWindowDays(){
+  if(State.visitsFullHistory || State.role==='merchandiser') return null; // merchandisers already load only their own visits
+  if(isPhoneDevice()) return VISITS_LITE_DAYS_PHONE;
+  if(State.role==='supervisor') return VISITS_LITE_DAYS_SUPERVISOR;
+  return null;
+}
+function stopVisitsListeners(){
+  ['unsubVisits','unsubVisitsPending'].forEach(k=>{ if(State[k]){ try{ State[k](); }catch(e){} State[k]=null; } });
+}
+function startVisitsForRole(){ State.visitsFullHistory = false; watchVisits(); }
+function loadFullVisitHistory(){
+  if(!confirm('Load the full visit history?\n\nOn a phone this can be slow or make the app restart. A laptop handles it fine.')) return;
+  State.visitsFullHistory = true;
+  watchVisits();
+  showToast('Loading full history…');
+}
+function visitWindowNoteHtml(){
+  if(!State.visitsWindowDays) return '';
+  return `<div class="hint" style="margin:6px 0 10px;padding:8px 10px;background:#FFF8E1;border:1px solid #FFE082;border-radius:10px;color:#6D4C41">📱 To keep the app fast and stable on this device, figures use visits from the <b>last ${State.visitsWindowDays} days</b>. <a href="#" style="color:var(--red);font-weight:700" onclick="loadFullVisitHistory();return false;">Load full history</a></div>`;
+}
 function watchVisits(){
   if(!isConfigured) return;
+  // Before anyone has logged in there is nothing to show — loading the whole visit history onto the login screen is what
+  // crashed phones ("can't open this page") before the person could even pick their name. Listeners start at login.
+  if(!State.role){ stopVisitsListeners(); State.visits = []; return; }
   const { collection, onSnapshot, query, orderBy, where } = firestoreFns;
   // Merchandisers have no manage tabs at all (see ROLES.merchandiser) — the only visit-related
   // screens they ever see are "New visit" and "My visits", both scoped to their own submissions.
@@ -1092,11 +1125,31 @@ function watchVisits(){
   // (No orderBy here deliberately — pairing an equality filter with orderBy on a different field
   // needs a composite Firestore index; sorting the small resulting set client-side avoids that.)
   const isMerchandiserOnly = State.role === 'merchandiser';
+  const winDays = visitsWindowDays();
+  State.visitsWindowDays = winDays;
   const q = isMerchandiserOnly
     ? query(collection(db, 'visits'), where('auditor', 'in', [...new Set([identityLabel(), identityLabel()+' ', State.name||''].filter(Boolean))])) // old visits were stamped with the untrimmed name
-    : query(collection(db, 'visits'), orderBy('submittedAt', 'desc'));
+    : winDays
+      ? query(collection(db, 'visits'), where('submittedAt', '>=', Date.now()-winDays*86400000), orderBy('submittedAt', 'desc')) // same field for filter + order → no composite index needed
+      : query(collection(db, 'visits'), orderBy('submittedAt', 'desc'));
   let firstSnapshot = true;
-  onSnapshot(q, snap => {
+  stopVisitsListeners();
+  // In the windowed (phone / supervisor) mode, also keep EVERY pending visit regardless of age so nothing waiting for approval is hidden.
+  const mergeVisits = () => {
+    const m = new Map();
+    (State._visitsPending||[]).forEach(v=>m.set(v.id,v));
+    (State._visitsMain||[]).forEach(v=>m.set(v.id,v));
+    State.visits = [...m.values()].sort((a,b)=>(b.submittedAt||0)-(a.submittedAt||0));
+  };
+  if(winDays && !isMerchandiserOnly){
+    State._visitsPending = [];
+    State.unsubVisitsPending = onSnapshot(query(collection(db,'visits'), where('status','==','pending')), snap => {
+      const arr = []; snap.forEach(d=>arr.push({ id:d.id, ...d.data() }));
+      State._visitsPending = arr; mergeVisits();
+      if(!isTypingNow()) render();
+    }, err => console.error('Pending visits listener failed:', err));
+  }
+  State.unsubVisits = onSnapshot(q, snap => {
     const conf = roleConf();
     const canSeeArrivals = (conf.manageTabs||[]).includes('arrivals');
     if(!firstSnapshot && canSeeArrivals){
@@ -1112,12 +1165,12 @@ function watchVisits(){
     const visits = [];
     snap.forEach(d => visits.push({ id: d.id, ...d.data() }));
     if(isMerchandiserOnly) visits.sort((a,b)=>(b.submittedAt||0)-(a.submittedAt||0)); // replaces the orderBy we skipped above
-    State.visits = visits;
+    if(winDays && !isMerchandiserOnly){ State._visitsMain = visits; mergeVisits(); } else State.visits = visits;
     firstSnapshot = false;
     // Never yank the screen out from under someone mid-keystroke — the data is still updated,
     // it just waits to redraw until they blur the field or take their next action.
     if(!isTypingNow()) render();
-  });
+  }, err => { console.error('Visits listener failed:', err); showToast('Could not load visits — check your connection'); });
 }
 function notifyFastCompletion(v, mins){
   showToast(`🔍 ${v.auditor} completed ${v.accountName} in ${fmtDuration(mins)} — investigate`);
@@ -1568,7 +1621,7 @@ function firstManageTab(conf){ return (conf.manageTabs && conf.manageTabs[0]) ||
 const KPI_TARGET = { OSA:60, SOS:15, SUC:80 };
 function kpiOk(kind, v){ return v!=null && isFinite(v) && v >= KPI_TARGET[kind]; }
 function kpiChip(kind, v, label){ return v==null ? statusChip('neutral', label) : statusChip(kpiOk(kind,v)?'on':'off', label); }
-const APP_BUILD = '2026-12-08 · discontinued branches';
+const APP_BUILD = '2026-12-28 · login-crash fix + excel hours';
 // Clears this app's cached files and reloads. Logins and unsent visit drafts live in localStorage, which
 // this never touches, so it's safe to tap mid-shift.
 async function forceAppUpdate(){
@@ -1807,7 +1860,7 @@ async function recordLocationLearning(visit){
   }catch(e){ console.error('location learning failed', e); }
 }
 function saveMe(){ localStorage.setItem('shelfpulse_me', JSON.stringify({role:State.role, name:State.name, merchCode:State.merchCode||null})); }
-function logout(){ State.role=null; State.name=''; State.tab='home'; localStorage.removeItem('shelfpulse_me'); render(); }
+function logout(){ State.role=null; State.name=''; State.tab='home'; localStorage.removeItem('shelfpulse_me'); stopVisitsListeners(); State.visits=[]; State.visitsFullHistory=false; render(); }
 function selectLoginRole(key){ State.loginRole = key; State.loginPassword=''; State.loginError=''; render(); }
 function backToLoginMenu(){ State.loginRole = null; State.loginError=''; render(); }
 function attemptMerchandiserLogin(name){
@@ -1830,7 +1883,7 @@ function attemptMerchEmpidLogin(){
   }
   State.role='merchandiser'; State.name=cleanName(State.pendingMerchName); State.merchCode=id; State.tab='home'; State.navContext='field';
   State.pendingMerchName=null; State.loginPassword='';
-  saveMe(); restoreDraftIfAny(); consumeDeepLinkIfEcommMerch(); render();
+  saveMe(); startVisitsForRole(); restoreDraftIfAny(); consumeDeepLinkIfEcommMerch(); render();
 }
 function cancelMerchLogin(){ State.pendingMerchName=null; State.loginError=''; render(); }
 function attemptPasswordLogin(){
@@ -1840,7 +1893,7 @@ function attemptPasswordLogin(){
     const matchedName = SUPERVISOR_PASSWORDS[pw];
     if(matchedName){
       State.role='supervisor'; State.name=matchedName; State.tab='home'; State.navContext='field';
-      State.loginRole=null; State.loginPassword=''; saveMe(); restoreDraftIfAny(); render();
+      State.loginRole=null; State.loginPassword=''; saveMe(); startVisitsForRole(); restoreDraftIfAny(); render();
     } else { State.loginError='Incorrect password for Supervisor.'; render(); }
     return;
   }
@@ -1848,7 +1901,7 @@ function attemptPasswordLogin(){
   if(conf && conf.password === pw){
     State.role=key; State.name=''; State.tab = conf.contexts[0]==='field' ? 'home' : firstManageTab(conf);
     State.navContext = conf.contexts[0];
-    State.loginRole=null; State.loginPassword=''; saveMe(); restoreDraftIfAny(); render();
+    State.loginRole=null; State.loginPassword=''; saveMe(); startVisitsForRole(); restoreDraftIfAny(); render();
   } else { State.loginError='Incorrect password.'; render(); }
 }
 async function saveAccounts(){ await refSetSafe('accounts', State.accounts, ACCOUNTS_DATA_VERSION); }
@@ -3460,7 +3513,7 @@ function screenDashboard(){
   }
   return `<div class="screen">
     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
-      <div><h1>Dashboard / لوحة التحكم</h1><p class="lede">Auto-rolled up from ${approved.length} approved visit${approved.length>1?'s':''}${dashCoverageText(approved)}.</p></div>
+      <div><h1>Dashboard / لوحة التحكم</h1><p class="lede">Auto-rolled up from ${approved.length} approved visit${approved.length>1?'s':''}${dashCoverageText(approved)}.</p>${visitWindowNoteHtml()}</div>
       <div style="display:flex;flex-direction:column;gap:6px;flex-shrink:0">
         <button class="btn-sm" style="background:var(--red);color:#fff;border:none;border-radius:9px;padding:8px 12px;font-size:11.5px;font-weight:700;cursor:pointer;white-space:nowrap" onclick="openPptExportMenu()" id="ppt-menu-btn">⬇ Export PPT</button>
         <button class="btn-sm" style="background:var(--green);color:#fff;border:none;border-radius:9px;padding:8px 12px;font-size:11.5px;font-weight:700;cursor:pointer;white-space:nowrap" onclick="exportExcel()" id="xlsx-btn">⬇ Export Excel</button>
@@ -3934,7 +3987,7 @@ function screenAccounts(){
 };
   return `<div class="screen">
     <h1>Customers / العملاء</h1>
-    <p class="lede">Every customer, drill into branches for last visit, duration &amp; totals.</p>
+    <p class="lede">Every customer, drill into branches for last visit, duration &amp; totals.</p>${visitWindowNoteHtml()}
     ${customers.map(c=>renderCust(c,false)).join('')}
     ${discCustomers.length ? `<h2 style="margin-top:22px">Discontinued / متوقف</h2><p class="lede">Not in the current route plan — view only. Their visit history is kept, but they carry no target and are <b>not counted</b> in the Dashboard, Scorecard, NPDs or PPT.</p>${discCustomers.map(c=>renderCust(c,true)).join('')}` : ''}
   </div>`;
@@ -5349,20 +5402,85 @@ async function loadXlsxLib(){
   await loadScriptOnce('./vendor-xlsx.js');
   if(!window.XLSX) throw new Error('Excel library failed to initialize — try reloading the page.');
 }
+// ---- Excel helpers: visit timing + working hours ----
+function xlClock(ts){ if(!ts) return ''; const d=new Date(ts); const p=n=>String(n).padStart(2,'0'); return `${p(d.getHours())}:${p(d.getMinutes())}`; }
+function xlHM(mins){ if(mins==null||!isFinite(mins)) return ''; const t=Math.round(mins); return `${Math.floor(t/60)}:${String(t%60).padStart(2,'0')}`; }
+function xlRound(n,d=2){ const f=Math.pow(10,d); return Math.round(n*f)/f; }
+// Visit start = check-in at the store (arrival) when there is one, otherwise the first photo; end = submit time.
+function visitTiming(v){
+  const start = v.arrivedAt || v.capturedAt || null;
+  const end = v.submittedAt || null;
+  const mins = visitDurationMinutes(v); // null when missing, negative or over 8h (offline sync artefact)
+  return { start, end, mins, source: v.arrivedAt ? 'Arrival check-in' : (v.capturedAt ? 'First photo' : '') };
+}
+function xlWeekStart(dateStr){ const d=new Date(dateStr+'T12:00:00'); const back=(d.getDay()+6)%7; d.setDate(d.getDate()-back); return d.toISOString().slice(0,10); } // Monday
+function xlAddDays(dateStr,n){ const d=new Date(dateStr+'T12:00:00'); d.setDate(d.getDate()+n); return d.toISOString().slice(0,10); }
+function buildWorkingHours(visits, supOf){
+  const days = {}; // key: person|date
+  visits.forEach(v=>{
+    if(v.status==='rejected' || !v.date) return;
+    const k = nameKey(v.auditor); if(!k) return;
+    const key = k+'|'+v.date;
+    const d = days[key] = days[key] || { merch: cleanName(v.auditor), sup: supOf(v.auditor)||'', date: v.date, visits:0, timed:0, mins:0, first:null, last:null };
+    d.visits++;
+    const t = visitTiming(v);
+    if(t.mins!=null){
+      d.timed++; d.mins += t.mins;
+      d.first = d.first==null ? t.start : Math.min(d.first, t.start);
+      d.last = d.last==null ? t.end : Math.max(d.last, t.end);
+    }
+  });
+  const dayRows = Object.values(days).sort((a,b)=>a.merch.localeCompare(b.merch)||a.date.localeCompare(b.date));
+  const roll = (keyFn, labelFn) => {
+    const g = {};
+    dayRows.forEach(d=>{
+      const key = nameKey(d.merch)+'|'+keyFn(d.date);
+      const r = g[key] = g[key] || { merch:d.merch, sup:d.sup, period:keyFn(d.date), days:0, visits:0, timed:0, mins:0, span:0 };
+      r.days++; r.visits+=d.visits; r.timed+=d.timed; r.mins+=d.mins;
+      if(d.first!=null && d.last!=null) r.span += (d.last-d.first)/60000;
+    });
+    return Object.values(g).sort((a,b)=>a.merch.localeCompare(b.merch)||a.period.localeCompare(b.period)).map(r=>labelFn(r));
+  };
+  return {
+    perDay: dayRows.map(d=>({
+      Merchandiser:d.merch, Supervisor:d.sup, Date:d.date, Visits:d.visits, 'Visits with timing':d.timed,
+      'First visit start': xlClock(d.first), 'Last visit end': xlClock(d.last),
+      'Time in stores (hours)': xlRound(d.mins/60), 'Time in stores (h:mm)': xlHM(d.mins),
+      'Day span first→last (hours)': (d.first!=null&&d.last!=null) ? xlRound((d.last-d.first)/3600000) : '',
+      'Avg minutes per visit': d.timed ? Math.round(d.mins/d.timed) : '',
+    })),
+    perWeek: roll(date=>xlWeekStart(date), r=>({
+      Merchandiser:r.merch, Supervisor:r.sup, 'Week starting (Mon)':r.period, 'Week ending (Sun)':xlAddDays(r.period,6),
+      'Days worked':r.days, Visits:r.visits, 'Visits with timing':r.timed,
+      'Time in stores (hours)': xlRound(r.mins/60), 'Time in stores (h:mm)': xlHM(r.mins),
+      'Avg hours per working day': r.days ? xlRound(r.mins/60/r.days) : '', 'Total day span (hours)': xlRound(r.span/60),
+    })),
+    perMonth: roll(date=>date.slice(0,7), r=>({
+      Merchandiser:r.merch, Supervisor:r.sup, Month:r.period,
+      'Days worked':r.days, Visits:r.visits, 'Visits with timing':r.timed,
+      'Time in stores (hours)': xlRound(r.mins/60), 'Time in stores (h:mm)': xlHM(r.mins),
+      'Avg hours per working day': r.days ? xlRound(r.mins/60/r.days) : '', 'Total day span (hours)': xlRound(r.span/60),
+    })),
+  };
+}
 async function exportExcel(){
   const btn = document.getElementById('xlsx-btn');
   if(btn){ btn.textContent = 'Building…'; btn.disabled = true; }
   try{
     await loadXlsxLib();
     const rows = [];
+    const acctById = {}; State.accounts.forEach(a=>{ acctById[a.id] = a; });
+    const supCache = {};
+    const supOf = name => { const k = nameKey(name); if(!(k in supCache)) supCache[k] = supervisorOfMerch(name) || ''; return supCache[k]; };
     State.visits.forEach(v=>{
+      const tm = visitTiming(v);
       (v.items||[]).forEach(it=>{
         const sku = SKU_MAP[it.skuId] || {};
         const c = computeItem(it);
         rows.push({
-          'Customer Code': (State.accounts.find(a=>a.id===v.accountId)||{}).customerId||'',
+          'Customer Code': (acctById[v.accountId]||{}).customerId||'',
           Account: v.accountName, Branch: v.branch, Channel: v.channel||'', Region: v.region||'',
-          Date: v.date, Auditor: v.auditor, Status: v.status,
+          Date: v.date, Auditor: v.auditor, Supervisor: supOf(v.auditor), Status: v.status,
           SKU: sku.name||'', Category: sku.category||'',
           'Opening Stock': it.opening, 'Deliveries': it.deliveries, 'Actual Shelf Stock (Closing)': it.closing,
           'Shahd Space Total (dedicated units)': it.shahdSpaceTotal, 'Actual Capacity Filled': it.actualCapacity,
@@ -5372,6 +5490,7 @@ async function exportExcel(){
           'SUC %': fmt(c.sfr,1), 'SOS %': fmt(c.sos,1), 'OSA': c.osa,
           'Stock Coverage (days)': isFinite(c.stockCoverage)?fmt(c.stockCoverage,1):'',
           'Days Since Last Visit': it.days,
+          'Visit Start': xlClock(tm.start), 'Visit End': xlClock(tm.end), 'Time Spent (min)': tm.mins!=null ? Math.round(tm.mins) : '',
           'Photos Captured': visitPhotos(v).length, 'Geo Lat': v.geo?v.geo.lat:'', 'Geo Lng': v.geo?v.geo.lng:'',
           'Submitted At': v.submittedAt ? new Date(v.submittedAt).toLocaleString() : '',
           'Reviewed By': v.reviewedBy||'', 'Review Note': v.reviewNote||'',
@@ -5379,9 +5498,30 @@ async function exportExcel(){
       });
     });
     if(rows.length===0){ showToast('No visit data yet to export'); return; }
-    const ws = window.XLSX.utils.json_to_sheet(rows);
+    // One row per visit with start / end / time spent
+    const visitRows = [...State.visits].filter(v=>v.date).sort((a,b)=>(cleanName(a.auditor)).localeCompare(cleanName(b.auditor))||a.date.localeCompare(b.date)||((a.arrivedAt||a.capturedAt||a.submittedAt||0)-(b.arrivedAt||b.capturedAt||b.submittedAt||0))).map(v=>{
+      const tm = visitTiming(v);
+      return {
+        Date:v.date, Merchandiser:cleanName(v.auditor), Supervisor:supOf(v.auditor),
+        'Customer Code': (acctById[v.accountId]||{}).customerId||'', Account:v.accountName, Branch:v.branch, Status:v.status,
+        'Visit Start': xlClock(tm.start), 'Visit End': xlClock(tm.end),
+        'Time Spent (min)': tm.mins!=null ? Math.round(tm.mins) : '', 'Time Spent (h:mm)': xlHM(tm.mins),
+        'Start taken from': tm.source, 'Note': (tm.mins==null && tm.start && tm.end) ? 'Over 8h or negative — treated as offline sync, not counted' : (!tm.start ? 'No start time recorded' : ''),
+      };
+    });
+    const hours = buildWorkingHours(State.visits, supOf);
     const wb = window.XLSX.utils.book_new();
-    window.XLSX.utils.book_append_sheet(wb, ws, 'Merch Input');
+    const add = (data, name) => {
+      const ws = window.XLSX.utils.json_to_sheet(data.length ? data : [{ Note:'No data' }]);
+      const cols = Object.keys(data[0]||{Note:''}).map(k=>({ wch: Math.max(10, Math.min(34, k.length+2)) }));
+      ws['!cols'] = cols;
+      window.XLSX.utils.book_append_sheet(wb, ws, name);
+    };
+    add(rows, 'Merch Input');
+    add(visitRows, 'Visit Times');
+    add(hours.perDay, 'Hours per Day');
+    add(hours.perWeek, 'Hours per Week');
+    add(hours.perMonth, 'Hours per Month');
     window.XLSX.writeFile(wb, `Shelf-Pulse-Merch-Input-${todayStr()}.xlsx`);
     showToast('Excel downloaded ✓');
   } catch(err){
@@ -7383,7 +7523,7 @@ function render(){
 Object.assign(window, {
   go, setNavContext, logout, selectLoginRole, backToLoginMenu, attemptMerchandiserLogin, attemptMerchEmpidLogin, cancelMerchLogin, attemptPasswordLogin, setLoginPassword,
   d, setDashSub, toggleCategory, toggleBranchRow, onAccountSearch, pickAccount, clearAccount,
-  toggleLine, lineField, lineFieldBlur, rejectPrompt, openVisit, skuField, setSkuNpd, priceBlur, editPriceBlur, approveVisit, addSku, removeSku,
+  toggleLine, lineField, lineFieldBlur, rejectPrompt, openVisit, skuField, setSkuNpd, priceBlur, editPriceBlur, approveVisit, loadFullVisitHistory, addSku, removeSku,
   submitVisit, setVisitStatus, capturePhoto, removePhotoAt, exportPpt, exportPptExecutive, exportPptAccount, exportExcel, resetVisits,
   exportPptTeamPerformance, setPptTeamMonth, openPptExportMenu, closePptExportMenu, choosePptAccountMode, setPptAccountSearch, runPptAccountExport,
   rejectBadPhoto, forceAppUpdate, setSkuScopeMode, toggleSkuScopePanel, setSkuScopeSearch, toggleSkuScopeCustomer, setScopeByCustomer, toggleSkuSoldAtSelected,
